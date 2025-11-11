@@ -7,11 +7,13 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		7D1D78962EC2B91600B98392 /* poi.jsonl in Resources */ = {isa = PBXBuildFile; fileRef = 7D1D78952EC2B91600B98392 /* poi.jsonl */; };
 		8338FDE62EC1577F002B910B /* yolopv2.mlpackage in Sources */ = {isa = PBXBuildFile; fileRef = 8338FDE52EC1577F002B910B /* yolopv2.mlpackage */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		15A769D62EBEDAD800403592 /* visor-please-work.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "visor-please-work.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		7D1D78952EC2B91600B98392 /* poi.jsonl */ = {isa = PBXFileReference; lastKnownFileType = text; path = poi.jsonl; sourceTree = "<group>"; };
 		8338FDE52EC1577F002B910B /* yolopv2.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = folder.mlpackage; path = yolopv2.mlpackage; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -53,6 +55,7 @@
 				15A769D82EBEDAD800403592 /* visor-please-work */,
 				15A769D72EBEDAD800403592 /* Products */,
 				8338FDE52EC1577F002B910B /* yolopv2.mlpackage */,
+				7D1D78952EC2B91600B98392 /* poi.jsonl */,
 			);
 			sourceTree = "<group>";
 		};
@@ -128,6 +131,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				7D1D78962EC2B91600B98392 /* poi.jsonl in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -268,7 +272,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = 6382TNX9FY;
+				DEVELOPMENT_TEAM = L3MS8K2ZU8;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
@@ -277,6 +281,8 @@
 				INFOPLIST_FILE = "visor-please-work/Info.plist";
 				INFOPLIST_KEY_NSCameraUsageDescription = "puh lease";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "puh lease";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "enable microphobne";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = enable;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
@@ -292,7 +298,7 @@
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = "jacob.visor-please-work";
+				PRODUCT_BUNDLE_IDENTIFIER = "willy.visor-please-work";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = auto;
@@ -316,7 +322,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = 6382TNX9FY;
+				DEVELOPMENT_TEAM = L3MS8K2ZU8;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
@@ -325,6 +331,8 @@
 				INFOPLIST_FILE = "visor-please-work/Info.plist";
 				INFOPLIST_KEY_NSCameraUsageDescription = "puh lease";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "puh lease";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "enable microphobne";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = enable;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
@@ -340,7 +348,7 @@
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = "jacob.visor-please-work";
+				PRODUCT_BUNDLE_IDENTIFIER = "willy.visor-please-work";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = auto;

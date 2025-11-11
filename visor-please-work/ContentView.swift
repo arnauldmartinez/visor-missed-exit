@@ -7,6 +7,8 @@ import CoreML
 import Accelerate
 import CoreGraphics
 import CoreVideo
+import AVFoundation
+import Speech
 
 // ===================== Hardcoded single-street endpoints =====================
 // Start  ≈ (34.152195, -118.116821)
@@ -39,6 +41,28 @@ enum AudioSession {
         }
     }
 }
+enum AudioRoute {
+    static func toRecord() {
+        let s = AVAudioSession.sharedInstance()
+        do {
+            try s.setCategory(.record, mode: .measurement, options: [.duckOthers, .allowBluetooth])
+            try s.setActive(true, options: [.notifyOthersOnDeactivation])
+        } catch {
+            print("⚠️ toRecord failed:", error)
+        }
+    }
+
+    static func toPlayback() {
+        let s = AVAudioSession.sharedInstance()
+        do {
+            try s.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+            try s.setActive(true, options: [])
+        } catch {
+            print("⚠️ toPlayback failed:", error)
+        }
+    }
+}
+
 
 // ===================== Model loader =====================
 final class ModelManager {
@@ -387,26 +411,46 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     private let av = AVSpeechSynthesizer()
     private var queue: [String] = []
+    var onAllDone: (() -> Void)?
+
     override init() {
         super.init()
         av.delegate = self
     }
+
     func sayQueued(_ s: String) {
         if av.isSpeaking || !queue.isEmpty {
             if queue.last != s { queue.append(s) }
+            kickIfNeeded()   // ensure start if not actually speaking
             return
         }
         speak(s)
     }
+
     private func speak(_ s: String) {
         let u = AVSpeechUtterance(string: s)
         u.rate = 0.48; u.pitchMultiplier = 1.0; u.volume = 1.0
         av.speak(u)
     }
+
+    func kickIfNeeded() {
+        // If we think we’re queued but nothing is speaking, start it.
+        if !av.isSpeaking, let first = queue.first {
+            queue.removeFirst()
+            speak(first)
+        }
+    }
+
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        if !queue.isEmpty { speak(queue.removeFirst()) }
+        if !queue.isEmpty {
+            speak(queue.removeFirst())
+        } else {
+            onAllDone?()
+        }
     }
 }
+
+
 
 // ===================== App VM =====================
 @MainActor
@@ -428,7 +472,11 @@ final class AppVM: ObservableObject {
     let nav = NavManager()
     let cam = CameraManager()
     let speaker = Speaker()
+    let geoVM = GeoLabelViewModel()
+    let wake = SpeechWakeService()
 
+
+    
     private var mlModel: MLModel?
     private var timer: DispatchSourceTimer?
     private var cancellables = Set<AnyCancellable>()
@@ -444,6 +492,25 @@ final class AppVM: ObservableObject {
     private let endItem   = makeItem(HARDCODED_END,   name: "End")
     private let meredithCoord: CLLocationCoordinate2D = MEREDITH_COORD // trigger point
     private var didAnnounceNearMeredith = false
+    
+    private let labelRules: [(pattern: String, mphMax: Double, message: String)] = [
+        // tweak patterns / thresholds / messages to taste
+        ("NO_PARKING",   5, "I can see you are parking, this is a no parking zone!"),
+    ]
+
+    private var lastGeoAnnouncedKey: String?
+    private var lastGeoAnnounceTS: CFAbsoluteTime = 0
+    private let geoCooldown: CFTimeInterval = 5.0 // seconds
+    // MARK: No-tag slow fallback config/state
+    private let noTagSpeedMaxMPH: Double = 5.0
+    private let noTagLingerSeconds: CFTimeInterval = 3.0    // require a brief dwell
+    private let noTagCooldown: CFTimeInterval = 10.0        // don't spam
+
+    private var noTagSlowStartTS: CFAbsoluteTime?
+    private var lastNoTagAnnounceTS: CFAbsoluteTime = 0
+    private let noTagMessage = "I don't see any signage here. If you're parking, double-check curb markings or meters."
+
+    
 
     init() {
         nav.$route
@@ -499,7 +566,113 @@ final class AppVM: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+        Publishers.CombineLatest(
+            geoVM.$activeLabels.removeDuplicates(),
+            nav.$userLocation.compactMap { $0 }
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] labels, here in
+            guard let self else { return }
+            if !labels.isEmpty {
+                self.handleGeo(labels: labels, here: here)     // your existing rule path
+            } else {
+                self.handleNoTagSlowdown(here: here)           // ← new fallback
+            }
+        }
+        .store(in: &cancellables)
+        wake.$lastQuestion
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] q in
+                guard let self = self else { return }
+                let qTrim = q.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !qTrim.isEmpty else { return }
+
+                let reply = self.answer(question: qTrim,
+                                        labels: self.geoVM.activeLabels,
+                                        here: self.nav.userLocation)
+
+                guard !reply.isEmpty else { return }
+
+                // 1) Stop hotword and free the mic
+                self.wake.stop()
+
+                // 2) Flip the session to playback for TTS
+                AudioRoute.toPlayback()
+
+                // 3) Speak (and “kick” in case we hit the rare queue race)
+                self.speaker.sayQueued(reply)
+                self.speaker.kickIfNeeded()
+            }
+            .store(in: &cancellables)
+
+        // When TTS finishes completely, re-arm wake listening (record session)
+        speaker.onAllDone = { [weak self] in
+            guard let self = self else { return }
+            AudioRoute.toRecord()
+            self.wake.start()
+        }
+
+
     }
+    private func answer(question q: String, labels: [String], here: CLLocation?) -> String {
+        print("answer called")
+        print(q)
+            let s = q.lowercased()
+            let mph = here.map { max($0.speed, 0) * 2.23693629 } ?? 0
+            func has(_ pat: String) -> Bool { labels.contains { $0.localizedCaseInsensitiveContains(pat) } }
+
+            // simple intents
+      
+            if has("NO_PARKING") { return "No, this is a no-parking zone." }
+            if has("2HR_PARKING") { return "Yes, you may park here for 2 hours." }
+            if labels.isEmpty { return "I’m not seeing a posted rule here. If you’re about to park, check curb markings or meters." }
+            return "The sign reads: \(labels.joined(separator: ", ").replacingOccurrences(of: "_", with: " "))."
+        
+        }
+    private func handleNoTagSlowdown(here: CLLocation) {
+//        // CoreLocation speed is m/s; can be negative when invalid.
+//        let speedMPH = max(here.speed, 0) * 2.23693629
+//        let now = CFAbsoluteTimeGetCurrent()
+//
+//        if speedMPH <= noTagSpeedMaxMPH {
+//            if noTagSlowStartTS == nil { noTagSlowStartTS = now }
+//            let lingered = (now - (noTagSlowStartTS ?? now)) >= noTagLingerSeconds
+//            let cooled   = (now - lastNoTagAnnounceTS) >= noTagCooldown
+//            if lingered && cooled {
+//                speaker.sayQueued(noTagMessage)
+//                lastNoTagAnnounceTS = now
+//            }
+//        } else {
+//            // Moving again: reset the dwell
+//            noTagSlowStartTS = nil
+//        }
+    }
+
+    private func handleGeo(labels: [String], here: CLLocation) {
+        guard !labels.isEmpty else { return }
+
+        let speedMS  = max(here.speed, 0)              // CoreLocation speed in m/s (can be -1)
+        let speedMPH = speedMS * 2.23693629
+
+        // Find first rule whose pattern appears in any active label
+        if let rule = labelRules.first(where: { pat, _, _ in
+            labels.contains { $0.localizedCaseInsensitiveContains(pat) }
+        }) {
+            let (_, mphMax, message) = rule
+            guard speedMPH <= mphMax else { return }
+
+            // De-dupe: only announce if labels changed or cooldown passed
+            let key = labels.sorted().joined(separator: "|")
+            let now = CFAbsoluteTimeGetCurrent()
+            guard lastGeoAnnouncedKey != key || (now - lastGeoAnnounceTS) > geoCooldown else { return }
+
+            speaker.sayQueued(message)
+            lastGeoAnnouncedKey = key
+            lastGeoAnnounceTS = now
+        }
+    }
+
 
     func setActive(_ active: Bool) {
         isActive = active
@@ -514,6 +687,8 @@ final class AppVM: ObservableObject {
         cam.start()
         nav.buildRoute(from: startItem, to: endItem)
         startTimer()
+        geoVM.start()
+        wake.start()
     }
 
     func stop() {
@@ -523,6 +698,8 @@ final class AppVM: ObservableObject {
         didAnnounceNearMeredith = false
         isNearStreet = false
         meredithDistanceFeet = nil
+        wake.stop()
+        
     }
 
     private func stopTimerOnly() {
@@ -547,7 +724,7 @@ final class AppVM: ObservableObject {
     private func tick() {
         guard isActive else { return }
         guard let ml = mlModel, let cg = cam.latestFrame else { return }
-
+        
         func now() -> CFAbsoluteTime { CFAbsoluteTimeGetCurrent() }
         func ms(_ s: CFAbsoluteTime) -> Double { s * 1000.0 }
         func fmt(_ x: Double) -> String { String(format: "%.1f", x) }
@@ -558,7 +735,11 @@ final class AppVM: ObservableObject {
 
         let tTotal0 = now()
         let inputSize = InferenceUtils.requiredInputSize(from: ml) ?? CGSize(width: 640, height: 640)
-
+        
+        if let here = nav.userLocation {
+            // Make sure handleGeo is thread-safe; it calls speaker.sayQueued on main.
+            handleGeo(labels: geoVM.activeLabels, here: here)
+        }
         // --- preprocess on main (CG/UIGraphics) ---
         var im0: UIImage!
         var provider: MLFeatureProvider!
@@ -583,8 +764,8 @@ final class AppVM: ObservableObject {
         let out: MLFeatureProvider
         do { out = try ml.prediction(from: provider) } catch { return }
         _ = now() - tInf0
-
-        // --- postproc (masks + parabola) ---
+//
+//        // --- postproc (masks + parabola) ---
         let tPost0 = now()
         guard let (daML, llML) = try? InferenceUtils.pickSegHeads(from: out),
               let (daMask, llMask) = try? UtilsFast.makeMasksFast(drivable: daML, lane: llML, padTop: padTop, padBottom: padBottom) else { return }
@@ -601,35 +782,49 @@ final class AppVM: ObservableObject {
         }
         _ = now() - tPost0
         let tTotal = now() - tTotal0
+//        let nearbyLabels = geoVM.activeLabels   // [] when none / no heading match yet
+//        let has = { (needle: String) in
+//            nearbyLabels.contains { $0.localizedCaseInsensitiveContains(needle) }
+//        }
+//        if has("2HR_PARKING_7AM_6PM"){
+//           
+//        }
+//        else {
+//            
+//        }
+        
+        
+        
+
 
         // --- UI + proximity-based lane announcement (trigger point) ---
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if let v = vis { self.latestOverlayFrame = v }
-            self.timingReport = "Inference: \(twoPrefixedLast2(ms(tTotal))) ms"
-
-            if let here = self.nav.userLocation {
-                let dMeters = here.distance(from: CLLocation(latitude: self.meredithCoord.latitude,
-                                                             longitude: self.meredithCoord.longitude))
-                let feet = dMeters * 3.28084
-                self.meredithDistanceFeet = feet
-
-                // Trigger radius (you set 2000 ft here)
-                let within = feet <= 800.0
-                self.isNearStreet = within
-
-                if within && !self.didAnnounceNearMeredith {
-                    let msg = "You are in an exit only lane. Merge left to continue straight."
-                    self.speaker.sayQueued(msg)
-                    self.didAnnounceNearMeredith = true
-                } else if dMeters > 1200.0 { // reset later
-                    self.didAnnounceNearMeredith = false
-                }
-            } else {
-                self.isNearStreet = false
-                self.meredithDistanceFeet = nil
-            }
-        }
+//        DispatchQueue.main.async { [weak self] in
+//            guard let self else { return }
+//            if let v = vis { self.latestOverlayFrame = v }
+//            self.timingReport = "Inference: \(twoPrefixedLast2(ms(tTotal))) ms"
+//
+//            if let here = self.nav.userLocation {
+//                let dMeters = here.distance(from: CLLocation(latitude: self.meredithCoord.latitude,
+//                                                             longitude: self.meredithCoord.longitude))
+//                let feet = dMeters * 3.28084
+//                self.meredithDistanceFeet = feet
+//
+//                // Trigger radius (you set 2000 ft here)
+//                let within = feet <= 800.0
+//                self.isNearStreet = within
+//
+//                if within && !self.didAnnounceNearMeredith {
+//                    let msg = "You are in an exit only lane. Merge left to continue straight."
+//                    self.speaker.sayQueued(msg)
+//                    self.didAnnounceNearMeredith = true
+//                } else if dMeters > 1200.0 { // reset later
+//                    self.didAnnounceNearMeredith = false
+//                }
+//            } else {
+//                self.isNearStreet = false
+//                self.meredithDistanceFeet = nil
+//            }
+//        }
     }
 
     // provider must be on main (CG/UIGraphics)
@@ -673,6 +868,7 @@ struct RouteOverlay: MapContent {
         MapPolyline(route.polyline).stroke(.blue, lineWidth: 6)
     }
 }
+
 // ===================== Landscape UI: full-screen map + overlays =====================
 struct ContentView: View {
     @StateObject private var vm = AppVM()
