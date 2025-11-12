@@ -21,7 +21,7 @@ final class SpeechWakeService: NSObject, ObservableObject {
     var onWake: (() -> Void)?
 
     // Config
-    private let wakeWord = "hey"                 // case-insensitive
+    private let wakeWord = "visor"                 // case-insensitive
     private let silenceWindow: TimeInterval = 0.25  // seconds without changes → finalize
 
     // Speech

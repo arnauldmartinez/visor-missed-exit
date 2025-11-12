@@ -464,6 +464,11 @@ final class AppVM: ObservableObject {
     // NEW: HUD fields
     @Published var nextStepText: String = "—"
     @Published var etaText: String = "—"
+    
+    // NEW: ACTIVE_WARNING config (adjustable in HUD menu)
+    @Published var activeWarningDelaySeconds: Double = 3.0      // how long to wait before warning
+    @Published var activeWarningCooldownSeconds: Double = 60.0  // how long before we can warn again
+
 
     // Distance/indicator to trigger point
     @Published var isNearStreet: Bool = false
@@ -475,7 +480,15 @@ final class AppVM: ObservableObject {
     let geoVM = GeoLabelViewModel()
     let wake = SpeechWakeService()
 
-
+    // Runtime state for ACTIVE_WARNING
+    private var activeWarningDelayStartTS: CFAbsoluteTime? = nil
+    private var lastActiveWarningSpokenTS: CFAbsoluteTime = 0
+    
+    func resetActiveWarningCooldown() {
+        // User hit RESET in the UI: clear cooldown and restart delay logic
+        lastActiveWarningSpokenTS = 0
+        activeWarningDelayStartTS = nil
+    }
     
     private var mlModel: MLModel?
     private var timer: DispatchSourceTimer?
@@ -573,13 +586,16 @@ final class AppVM: ObservableObject {
         .receive(on: RunLoop.main)
         .sink { [weak self] labels, here in
             guard let self else { return }
+            self.handleActiveWarning(labels: labels, here: here)
             if !labels.isEmpty {
-                self.handleGeo(labels: labels, here: here)     // your existing rule path
+                self.handleGeo(labels: labels, here: here)           // existing behavior
+                 // NEW behavior
             } else {
-                self.handleNoTagSlowdown(here: here)           // ← new fallback
+                self.handleNoTagSlowdown(here: here)
             }
         }
         .store(in: &cancellables)
+
         wake.$lastQuestion
             .dropFirst()
             .receive(on: RunLoop.main)
@@ -672,6 +688,60 @@ final class AppVM: ObservableObject {
             lastGeoAnnounceTS = now
         }
     }
+    
+    private func handleActiveWarning(labels: [String], here: CLLocation) {
+        // Assumption: GeoLabelViewModel includes "ACTIVE_WARNING" in activeLabels
+        // only when you are spatially "within" that tag (e.g. ~5 m).
+        // If your activation radius is different, tweak that in GeoLabelViewModel.
+        let now = CFAbsoluteTimeGetCurrent()
+        let hasActiveWarning = labels.contains {
+            $0.localizedCaseInsensitiveContains("ACTIVE_WARNING")
+        }
+//        let hasActiveWarning = true
+
+        // If we're not inside the ACTIVE_WARNING region, forget any pending delay
+        guard hasActiveWarning else {
+            activeWarningDelayStartTS = nil
+            return
+        }
+        
+
+        // Respect cooldown: if we spoke recently, do nothing
+        let cooldown = max(activeWarningCooldownSeconds, 0)
+        if cooldown > 0, now - lastActiveWarningSpokenTS < cooldown {
+            return
+        }
+
+        // Start timing the delay the first time we see ACTIVE_WARNING
+        if activeWarningDelayStartTS == nil {
+            activeWarningDelayStartTS = now
+            return
+        }
+
+        // Check if delay has elapsed
+        let delay = max(activeWarningDelaySeconds, 0)
+        let elapsed = now - (activeWarningDelayStartTS ?? now)
+
+        if delay <= 0 || elapsed >= delay {
+            // Fire the warning
+            self.wake.stop()
+            AudioRoute.toPlayback()
+            speaker.sayQueued(
+                "It seems you are trying to park, please remember this is a no-parking zone."
+            )
+            self.speaker.kickIfNeeded()
+
+            // Record cooldown and reset delay so the next warning requires a fresh dwell
+            lastActiveWarningSpokenTS = now
+            activeWarningDelayStartTS = nil
+            speaker.onAllDone = { [weak self] in
+                guard let self = self else { return }
+                AudioRoute.toRecord()
+                self.wake.start()
+            }
+        }
+    }
+
 
 
     func setActive(_ active: Bool) {
@@ -873,6 +943,8 @@ struct RouteOverlay: MapContent {
 struct ContentView: View {
     @StateObject private var vm = AppVM()
     @Environment(\.scenePhase) private var scenePhase
+    
+    @State private var showHUDMenu: Bool = false
 
     var body: some View {
         GeometryReader { geo in
@@ -913,19 +985,51 @@ struct ContentView: View {
                     Spacer()
                 }
 
-                // BOTTOM-RIGHT: HUD ("Listening" + ETA + next step + inference)
+                // BOTTOM-RIGHT: HUD + tappable settings menu
                 VStack {
                     Spacer()
                     HStack {
                         Spacer()
-                        HUDOverlay(statusText: "Listening",
-                                   inferenceText: vm.timingReport,
-                                   etaText: vm.etaText,
-                                   nextStep: vm.nextStepText)
-                            .padding(.trailing, 16)
-                            .padding(.bottom, 16)
+                        VStack(alignment: .trailing, spacing: 8) {
+
+                            // Menu that pops up above the HUD
+                            if showHUDMenu {
+                                HUDSettingsMenu(
+                                    delaySeconds: $vm.activeWarningDelaySeconds,
+                                    cooldownSeconds: $vm.activeWarningCooldownSeconds,
+                                    onResetCooldown: {
+                                        vm.resetActiveWarningCooldown()
+                                    },
+                                    onClose: {
+                                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                            showHUDMenu = false
+                                        }
+                                    }
+                                )
+                                .transition(
+                                    .move(edge: .trailing)
+                                    .combined(with: .opacity)
+                                )
+                            }
+
+
+                            // The HUD itself (tap to toggle the menu)
+                            HUDOverlay(statusText: "Listening",
+                                       inferenceText: vm.timingReport,
+                                       etaText: vm.etaText,
+                                       nextStep: vm.nextStepText)
+                                .contentShape(Rectangle()) // makes the whole card tappable
+                                .onTapGesture {
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                        showHUDMenu.toggle()
+                                    }
+                                }
+                        }
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 16)
                     }
                 }
+
             }
         }
         .onAppear {
@@ -986,6 +1090,92 @@ struct HUDOverlay: View {
         .shadow(color: .black.opacity(0.28), radius: 12, x: 0, y: 6) // was heavier
     }
 }
+// ===================== HUD Settings Menu (pops up when HUD tapped) =====================
+struct HUDSettingsMenu: View {
+    @Binding var delaySeconds: Double
+    @Binding var cooldownSeconds: Double
+    var onResetCooldown: () -> Void
+    var onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("HUD Settings")
+                    .font(.headline)
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill")
+                        .imageScale(.medium)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider().opacity(0.3)
+
+            VStack(alignment: .leading, spacing: 12) {
+
+                // Delay slider
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Active warning delay")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack {
+                        Slider(value: $delaySeconds, in: 0...10, step: 1)
+                        Text("\(Int(delaySeconds)) s")
+                            .font(.caption.monospaced())
+                            .frame(width: 40, alignment: .trailing)
+                    }
+                }
+
+                // Cooldown slider
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Active warning cooldown")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack {
+                        Slider(value: $cooldownSeconds, in: 0...180, step: 5)
+                        Text("\(Int(cooldownSeconds)) s")
+                            .font(.caption.monospaced())
+                            .frame(width: 48, alignment: .trailing)
+                    }
+                }
+
+                // RESET button
+                Button {
+                    onResetCooldown()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.counterclockwise")
+                        Text("Reset cooldown")
+                    }
+                    .font(.caption.bold())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(Color.white.opacity(0.10))
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(.ultraThinMaterial)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(.white.opacity(0.12), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 16, x: 0, y: 8)
+        .frame(maxWidth: 280)
+    }
+}
+
 
 
 extension UIImage {
